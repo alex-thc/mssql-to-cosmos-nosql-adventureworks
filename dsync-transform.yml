@@ -1,0 +1,8 @@
+defaultmapping: default
+mappings:
+  - namespace: default
+    delete: ["ID"]
+    add: ["id"]
+    mapid: "string(id)"
+    cel:
+      id: string(parent.ID)

@@ -1,0 +1,224 @@
+driver: sqlserver
+connectionstring: sqlserver://sa:mypassword!@YOUR_HOST:1433?database=AdventureWorks
+mappings:
+  # ============================================================================
+  # CustomerOrders Container - Customer documents
+  # Partition Key: customer_{CustomerID}
+  # ============================================================================
+  - namespace: CustomerOrders.customers
+    countquery: "SELECT COUNT(1) FROM Sales.Customer c WHERE c.PersonID IS NOT NULL"
+    partitionquery: "SELECT 'customer_' + CAST(c.CustomerID AS VARCHAR) AS ID FROM Sales.Customer c TABLESAMPLE (1 PERCENT) WHERE c.PersonID IS NOT NULL"
+    query: |
+      SELECT 
+          'customer_' + CAST(c.CustomerID AS VARCHAR) AS ID,
+          'customer_' + CAST(c.CustomerID AS VARCHAR) AS partitionKey,
+          'customer' AS type,
+          p.PersonType AS personType,
+          p.FirstName AS firstName,
+          p.LastName AS lastName,
+          e.EmailAddress AS emailAddress,
+          c.AccountNumber AS accountNumber,
+          c.TerritoryID AS territoryId,
+          (SELECT 
+              'addr_' + CAST(a.AddressID AS VARCHAR) AS addressId,
+              at.Name AS type,
+              a.AddressLine1 AS addressLine1,
+              a.AddressLine2 AS addressLine2,
+              a.City AS city,
+              a.StateProvinceID AS stateProvinceId,
+              a.PostalCode AS postalCode,
+              sp.CountryRegionCode AS countryRegionCode
+           FROM Person.BusinessEntityAddress bea
+           JOIN Person.Address a ON a.AddressID = bea.AddressID
+           JOIN Person.AddressType at ON at.AddressTypeID = bea.AddressTypeID
+           JOIN Person.StateProvince sp ON sp.StateProvinceID = a.StateProvinceID
+           WHERE bea.BusinessEntityID = p.BusinessEntityID
+           FOR JSON PATH) AS addresses,
+          c.ModifiedDate AS customerSince,
+          c.ModifiedDate AS modifiedDate
+      FROM Sales.Customer c
+      JOIN Person.Person p ON p.BusinessEntityID = c.PersonID
+      LEFT JOIN Person.EmailAddress e ON e.BusinessEntityID = p.BusinessEntityID
+      WHERE c.PersonID IS NOT NULL
+    limit: 500
+    cols: ["ID"]
+    decodejson: ["addresses"]
+    changes:
+      - query: "SELECT 'customer_' + CAST(c.CustomerID AS VARCHAR) AS ID, CT.SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Sales.Customer, @p1) AS CT JOIN Sales.Customer c ON c.CustomerID = CT.CustomerID WHERE c.PersonID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'customer_' + CAST(c.CustomerID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Person.Person, @p1) AS CT JOIN Sales.Customer c ON c.PersonID = CT.BusinessEntityID WHERE c.CustomerID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'customer_' + CAST(c.CustomerID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Person.EmailAddress, @p1) AS CT JOIN Sales.Customer c ON c.PersonID = CT.BusinessEntityID WHERE c.CustomerID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'customer_' + CAST(c.CustomerID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Person.BusinessEntityAddress, @p1) AS CT JOIN Sales.Customer c ON c.PersonID = CT.BusinessEntityID WHERE c.CustomerID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+
+  # ============================================================================
+  # CustomerOrders Container - Order documents (with embedded order items)
+  # Partition Key: customer_{CustomerID}
+  # ============================================================================
+  - namespace: CustomerOrders.orders
+    countquery: "SELECT COUNT(1) FROM Sales.SalesOrderHeader"
+    partitionquery: "SELECT 'order_' + CAST(SalesOrderID AS VARCHAR) AS ID FROM Sales.SalesOrderHeader TABLESAMPLE (1 PERCENT)"
+    query: |
+      SELECT 
+          'order_' + CAST(soh.SalesOrderID AS VARCHAR) AS ID,
+          'customer_' + CAST(soh.CustomerID AS VARCHAR) AS partitionKey,
+          'order' AS type,
+          'customer_' + CAST(soh.CustomerID AS VARCHAR) AS customerId,
+          p.FirstName + ' ' + p.LastName AS customerName,
+          soh.SalesOrderNumber AS salesOrderNumber,
+          soh.OrderDate AS orderDate,
+          soh.DueDate AS dueDate,
+          soh.ShipDate AS shipDate,
+          soh.Status AS status,
+          soh.OnlineOrderFlag AS onlineOrderFlag,
+          CAST(soh.SubTotal AS FLOAT) AS subTotal,
+          CAST(soh.TaxAmt AS FLOAT) AS taxAmt,
+          CAST(soh.Freight AS FLOAT) AS freight,
+          CAST(soh.TotalDue AS FLOAT) AS totalDue,
+          (SELECT 
+              a.AddressLine1 AS addressLine1,
+              a.AddressLine2 AS addressLine2,
+              a.City AS city,
+              a.StateProvinceID AS stateProvinceId,
+              a.PostalCode AS postalCode
+           FROM Person.Address a
+           WHERE a.AddressID = soh.ShipToAddressID
+           FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS shipToAddress,
+          (SELECT 
+              sod.SalesOrderDetailID AS orderDetailId,
+              sod.ProductID AS productId,
+              pr.Name AS productName,
+              sod.OrderQty AS orderQty,
+              sod.UnitPrice AS unitPrice,
+              sod.UnitPriceDiscount AS unitPriceDiscount,
+              sod.LineTotal AS lineTotal
+           FROM Sales.SalesOrderDetail sod
+           JOIN Production.Product pr ON pr.ProductID = sod.ProductID
+           WHERE sod.SalesOrderID = soh.SalesOrderID
+           FOR JSON PATH) AS orderItems,
+          soh.ModifiedDate AS modifiedDate
+      FROM Sales.SalesOrderHeader soh
+      JOIN Sales.Customer c ON c.CustomerID = soh.CustomerID
+      LEFT JOIN Person.Person p ON p.BusinessEntityID = c.PersonID
+    limit: 500
+    cols: ["ID"]
+    decodejson: ["shipToAddress", "orderItems"]
+    changes:
+      - query: "SELECT 'order_' + CAST(soh.SalesOrderID AS VARCHAR) AS ID, CT.SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Sales.SalesOrderHeader, @p1) AS CT JOIN Sales.SalesOrderHeader soh ON soh.SalesOrderID = CT.SalesOrderID"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'order_' + CAST(sod.SalesOrderID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Sales.SalesOrderDetail, @p1) AS CT JOIN Sales.SalesOrderDetail sod ON sod.SalesOrderDetailID = CT.SalesOrderDetailID"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'order_' + CAST(soh.SalesOrderID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Person.Address, @p1) AS CT JOIN Sales.SalesOrderHeader soh ON soh.ShipToAddressID = CT.AddressID WHERE soh.SalesOrderID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+
+  # ============================================================================
+  # ProductReviews Container - Product documents
+  # Partition Key: product_{ProductID}
+  # ============================================================================
+  - namespace: ProductReviews.products
+    countquery: "SELECT COUNT(1) FROM Production.Product"
+    partitionquery: "SELECT 'product_' + CAST(ProductID AS VARCHAR) AS ID FROM Production.Product TABLESAMPLE (1 PERCENT)"
+    query: |
+      SELECT 
+          'product_' + CAST(pr.ProductID AS VARCHAR) AS ID,
+          'product_' + CAST(pr.ProductID AS VARCHAR) AS partitionKey,
+          'product' AS type,
+          pr.ProductNumber AS productNumber,
+          pr.Name AS name,
+          pr.Color AS color,
+          CAST(pr.ListPrice AS FLOAT) AS listPrice,
+          CAST(pr.StandardCost AS FLOAT) AS standardCost,
+          pc.Name AS categoryName,
+          psc.Name AS subcategoryName,
+          pr.ProductLine AS productLine,
+          pr.Size AS size,
+          pr.Weight AS weight,
+          pr.SellStartDate AS sellStartDate,
+          pr.SellEndDate AS sellEndDate,
+          pd.Description AS description,
+          (SELECT AVG(CAST(r.Rating AS FLOAT)) FROM Production.ProductReview r WHERE r.ProductID = pr.ProductID) AS averageRating,
+          (SELECT COUNT(1) FROM Production.ProductReview r WHERE r.ProductID = pr.ProductID) AS reviewCount,
+          pr.ModifiedDate AS modifiedDate
+      FROM Production.Product pr
+      LEFT JOIN Production.ProductSubcategory psc ON psc.ProductSubcategoryID = pr.ProductSubcategoryID
+      LEFT JOIN Production.ProductCategory pc ON pc.ProductCategoryID = psc.ProductCategoryID
+      LEFT JOIN Production.ProductModelProductDescriptionCulture pmpdc ON pmpdc.ProductModelID = pr.ProductModelID AND pmpdc.CultureID = 'en'
+      LEFT JOIN Production.ProductDescription pd ON pd.ProductDescriptionID = pmpdc.ProductDescriptionID
+    limit: 500
+    cols: ["ID"]
+    changes:
+      - query: "SELECT 'product_' + CAST(pr.ProductID AS VARCHAR) AS ID, CT.SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Production.Product, @p1) AS CT JOIN Production.Product pr ON pr.ProductID = CT.ProductID"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'product_' + CAST(pr.ProductID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Production.ProductSubcategory, @p1) AS CT JOIN Production.Product pr ON pr.ProductSubcategoryID = CT.ProductSubcategoryID WHERE pr.ProductID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'product_' + CAST(pr.ProductID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Production.ProductCategory, @p1) AS CT JOIN Production.ProductSubcategory psc ON psc.ProductCategoryID = CT.ProductCategoryID JOIN Production.Product pr ON pr.ProductSubcategoryID = psc.ProductSubcategoryID WHERE pr.ProductID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+      - query: "SELECT 'product_' + CAST(prv.ProductID AS VARCHAR) AS ID, 'U' AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Production.ProductReview, @p1) AS CT JOIN Production.ProductReview prv ON prv.ProductReviewID = CT.ProductReviewID WHERE prv.ProductID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+
+  # ============================================================================
+  # ProductReviews Container - Review documents
+  # Partition Key: product_{ProductID}
+  # ============================================================================
+  - namespace: ProductReviews.reviews
+    countquery: "SELECT COUNT(1) FROM Production.ProductReview"
+    partitionquery: "SELECT 'review_' + CAST(ProductReviewID AS VARCHAR) AS ID FROM Production.ProductReview TABLESAMPLE (1 PERCENT)"
+    query: |
+      SELECT 
+          'review_' + CAST(r.ProductReviewID AS VARCHAR) AS ID,
+          'product_' + CAST(r.ProductID AS VARCHAR) AS partitionKey,
+          'review' AS type,
+          'product_' + CAST(r.ProductID AS VARCHAR) AS productId,
+          r.ReviewerName AS reviewerName,
+          r.EmailAddress AS emailAddress,
+          r.Rating AS rating,
+          r.Comments AS comments,
+          r.ReviewDate AS reviewDate,
+          r.ModifiedDate AS modifiedDate
+      FROM Production.ProductReview r
+    limit: 500
+    cols: ["ID"]
+    changes:
+      - query: "SELECT 'review_' + CAST(r.ProductReviewID AS VARCHAR) AS ID, CT.SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Production.ProductReview, @p1) AS CT JOIN Production.ProductReview r ON r.ProductReviewID = CT.ProductReviewID"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
+
+  # ============================================================================
+  # ShoppingCarts Container - Cart documents (aggregated from ShoppingCartItem)
+  # Partition Key: cart_{ShoppingCartID}
+  # ============================================================================
+  - namespace: ShoppingCarts
+    countquery: "SELECT COUNT(DISTINCT ShoppingCartID) FROM Sales.ShoppingCartItem"
+    partitionquery: "SELECT DISTINCT 'cart_' + ShoppingCartID AS ID FROM Sales.ShoppingCartItem"
+    query: |
+      SELECT 
+          'cart_' + sci.ShoppingCartID AS ID,
+          'cart_' + sci.ShoppingCartID AS partitionKey,
+          'cart' AS type,
+          sci.ShoppingCartID AS sessionId,
+          (SELECT 
+              'product_' + CAST(i.ProductID AS VARCHAR) AS productId,
+              p.Name AS productName,
+              p.ListPrice AS listPrice,
+              i.Quantity AS quantity,
+              i.DateCreated AS addedDate
+           FROM Sales.ShoppingCartItem i
+           JOIN Production.Product p ON p.ProductID = i.ProductID
+           WHERE i.ShoppingCartID = sci.ShoppingCartID
+           FOR JSON PATH) AS items,
+          CAST((SELECT SUM(i.Quantity * p.ListPrice) 
+           FROM Sales.ShoppingCartItem i 
+           JOIN Production.Product p ON p.ProductID = i.ProductID 
+           WHERE i.ShoppingCartID = sci.ShoppingCartID) AS FLOAT) AS cartTotal,
+          MIN(sci.DateCreated) AS createdDate,
+          MAX(sci.ModifiedDate) AS modifiedDate,
+          86400 AS ttl
+      FROM Sales.ShoppingCartItem sci
+      GROUP BY sci.ShoppingCartID
+    limit: 500
+    cols: ["ID"]
+    decodejson: ["items"]
+    changes:
+      - query: "SELECT 'cart_' + sci.ShoppingCartID AS ID, CASE WHEN CT.SYS_CHANGE_OPERATION = 'D' THEN 'D' ELSE 'U' END AS SYS_CHANGE_OPERATION, CHANGE_TRACKING_CURRENT_VERSION() FROM CHANGETABLE(CHANGES Sales.ShoppingCartItem, @p1) AS CT JOIN Sales.ShoppingCartItem sci ON sci.ShoppingCartItemID = CT.ShoppingCartItemID WHERE sci.ShoppingCartID IS NOT NULL"
+        initialcursorquery: "SELECT CHANGE_TRACKING_CURRENT_VERSION()"
